@@ -92,9 +92,11 @@ processors:
     norm_exception_mode: null
     action_filter:
       _target_: g05.data_processor.transforms.action_filter.DummyActionFilter
+    # Train-time augmentation via the built-in pipelines: head camera = random 95-100% scale-crop
+    # + color jitter (train_bridge), wrist camera = color jitter only (train_exterior). Val stays plain.
     train_transforms:
-      head: ${oc.load:configs/data/_transforms.yaml,val}
-      wrist: ${oc.load:configs/data/_transforms.yaml,val}
+      head: ${oc.load:configs/data/_transforms.yaml,train_bridge}
+      wrist: ${oc.load:configs/data/_transforms.yaml,train_exterior}
       missing_right_wrist: ${oc.load:configs/data/_transforms.yaml,val}
     val_transforms:
       head: ${oc.load:configs/data/_transforms.yaml,val}
