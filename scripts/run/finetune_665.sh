@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export WANDB_PROJECT=MotorPlacing
 # Fill these in your shell / job environment, not in this repository:
 # export G05_DATASET_DIR=       # LeRobot v2.1 root containing meta/, data/, videos/
 # export G05_OUTPUT_DIR=        # Writable training output root
-# export WANDB_PROJECT=        # Your W&B project; defaults to G0.5_665
+# WANDB_PROJECT is set above for this MotorPlacing training.
 # export WANDB_ENTITY=         # Optional account/team; defaults to your authenticated account
 # WANDB_API_KEY is injected by your environment. No wandb.login() is called here.
 # Optional: G05_NORM_MODE=z-score, G05_VAL_PROPORTION=0.05, NPROC_PER_NODE=1
