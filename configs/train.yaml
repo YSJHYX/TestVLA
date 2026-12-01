@@ -19,6 +19,28 @@ output_dir: ${hydra:runtime.output_dir}
 # checkpointing
 checkpointing_steps: 2000
 
+# Keep only the newest N step_*.pt plus whatever last.pt/best.pt point at (0 = keep all).
+checkpoint_keep_last: 0
+
+# Full validation pass at every checkpoint node (all ranks; separate loader, so its batch
+# size and frame stride do not touch the single-batch periodic eval below).
+# frame_stride takes every k-th frame inside each val episode (1 = every frame).
+eval_full:
+  enabled: false
+  frame_stride: 1
+  batch_size: 16
+  codec_batches: 1      # batches per pass on which codec reconstruction metrics also run
+  snapshot_samples: 4   # eval snapshot written once per pass, capped to this many samples
+
+# Early stopping on the full-validation metric; patience counts consecutive passes without
+# an improvement of more than min_delta_rel (relative to |best|).
+early_stopping:
+  enabled: false
+  metric: eval_full/action/rollout/fm_action_mae_deg_unclipped
+  mode: min
+  min_delta_rel: 0.002
+  patience: 4
+
 # eval
 eval_steps: 100
 

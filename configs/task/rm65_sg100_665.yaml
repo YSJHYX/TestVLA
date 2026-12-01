@@ -9,6 +9,22 @@ shard_datasets_by_node: false
 use_fsdp: false
 datastatics_path: null
 rm665_metrics: true
+# Checkpoint nodes double as full-validation + early-stopping points (≈0.24 epoch at
+# ~25k steps/epoch on the task-1 split); only best.pt + the newest 2 checkpoints are kept.
+checkpointing_steps: 6000
+checkpoint_keep_last: 2
+eval_full:
+  enabled: true
+  frame_stride: 8
+  batch_size: 16
+  codec_batches: 1
+  snapshot_samples: 4
+early_stopping:
+  enabled: true
+  metric: eval_full/action/rollout/fm_action_mae_deg_unclipped
+  mode: min
+  min_delta_rel: 0.002
+  patience: 4
 vlm:
   cotrain: false
 deploy_checkpoint:
@@ -40,7 +56,7 @@ model:
   use_pretrained_norm_stats: false
   batch_size: 8
   num_workers: 4
-  max_epochs: 10
+  max_epochs: 5
   learning_rate: 4.0e-05
   warmup_steps: 200
   warmup_ratio: null

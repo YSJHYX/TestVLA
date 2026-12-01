@@ -99,8 +99,27 @@ Codec 是共享的冻结预训练模块。这些曲线随验证 batch 改变而�
 - 启用 `logger.type=wandb`，由外部环境提供 W&B 认证；本轮不加入自动登录代码。
 - `G05_VAL_DATASET_DIR` 指向独立 40-episode 验证集。
 - `logger.log_steps=10` 时训练 loss/梯度每 10 个 optimizer step 记录。
-- `eval_steps=100` 时物理预测误差及 codec 重建误差每 100 个 optimizer step 记录。当前代码每次取一个 validation batch，不是完整遍历 40 条 episode；验证步数应与 log_steps 对齐。
+- `eval_steps=100` 时物理预测误差及 codec 重建误差每 100 个 optimizer step 记录。周期评估每次只取一个 validation batch（16 个连续帧，顺序遍历），是噪声较大的滑动估计，不要用单点选择 checkpoint；验证步数应与 log_steps 对齐。
 - 本轮总步数为 10000 且仅保留最终策略 checkpoint 时，可设 `checkpointing_steps=10001`，不改变上述周期评估频率。
+
+## Checkpoint 节点的全量验证与早停（`eval_full.*` / `early_stopping.*`）
+
+665 任务配置在**每个 checkpoint 节点**另跑一次全量验证：所有 rank 各自遍历独立验证集的一个分片（`DistributedSampler(shuffle=False)`），本地累加 `per_emb` 的 sum/count 与按 batch 大小加权的标量，结束时做一次 `all_gather_object`，得到对全部有效元素精确加权的指标。模型在该 pass 期间处于 eval 模式（训练期的 memory-frame drop / dropout 不参与），结束后恢复。
+
+- `eval_full.enabled`：开关；`--dry-run` 与 overfit 模式下不运行。
+- `eval_full.frame_stride`：每条验证 episode 内每隔 k 帧取 1（默认 8；`=1` 为逐帧全量）。每条 episode 的所有阶段都被覆盖，只是不取每一帧；相邻帧的动作窗口重叠 31/32，统计上几乎无损失。
+- `eval_full.batch_size`：该 pass 的 batch，独立于 `batch_size_val`（no-grad，可大于训练 batch）。
+- `eval_full.codec_batches`：codec 重建指标只在本 pass 的前 N 个 batch 上再跑一次；`eval_full.snapshot_samples`：HTML 快照每个 pass 写一次并限制样本数。
+
+键名与周期评估一一对应，只换前缀：`eval_full/action/rollout/{ar,fm}_action_mae_deg_{unclipped,bounded}`、`eval_full/action/rollout/per_group/<group>/…`、`eval_full/action/teacher_forcing/*`、`per_emb_full/rm65_sg100/eval/*`、`eval_full/codec_encode_decode_unclipped/*`。另加 `eval_full/meta/{num_samples,num_batches,time_sec,time_per_batch_sec}`；首个真实 pass 的 `time_per_batch_sec` 可用来校准 stride 与 `checkpointing_steps`。
+
+早停与 best checkpoint：
+
+- `early_stopping.metric`（默认 `eval_full/action/rollout/fm_action_mae_deg_unclipped`，`mode=min`）。每次全量验证后，若指标比历史最优改善超过 `min_delta_rel`（相对 |best|，默认 0.2%）则记为新的 best，否则 `bad_evals +1`；连续 `patience`（默认 4）次无改善即停止训练。所有 rank 用同一份 reduce 后的数值做决定，退出同步。
+- 产物：`best.pt` → `checkpoints/step_<best>.pt`（相对软链，同 `last.pt`）；`best.json`、`early_stopping.json`（含完整 history）。W&B 中 `eval_full/early_stopping/{best_value,best_step,bad_evals}`。
+- `checkpoint_keep_last`（默认 2）：只保留最新的 N 个 `step_*.pt`，外加 `last.pt`/`best.pt` 指向的那个；`0` 表示全部保留。
+- 早停状态随 checkpoint 一起保存。checkpoint 在该节点的全量验证**之前**写入，因此它记录的是上一次验证后的状态；恢复训练后 patience 至多多算一次。
+- 最终 checkpoint 若不落在节点上，会在保存后补做一次全量验证，同样参与 best 的竞争。
 
 ## 本轮验证范围
 

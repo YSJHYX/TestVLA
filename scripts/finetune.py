@@ -33,7 +33,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 # from torch.utils.data.distributed import DistributedSampler
 from torch.optim import AdamW
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from transformers.utils.versions import require_version
 
 from g05.data.base_lerobot_dataset import BaseLerobotDataset
@@ -69,6 +69,12 @@ from utils.metric import resolve_parts_meta
 from utils.preflight import build_filter_str, run_preflight_checks
 from utils.eval_snapshot import save_train_snapshot
 from utils.train_eval import PeriodicEvaluator
+from utils.early_stopping import (
+    EarlyStopping,
+    prune_checkpoints,
+    update_best_symlink,
+    write_json as write_early_stopping_json,
+)
 
 register_default_resolvers()
 
@@ -82,6 +88,78 @@ require_version("datasets==3.6.0", "To fix: uv pip install datasets==3.6.0")
 
 # Sane Defaults
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+
+def strided_frame_indices(mixture_dataset, stride):
+    """Global sample indices taking every ``stride``-th frame inside each episode.
+
+    Keeps every episode represented (all phases of every trajectory) while cutting the
+    full-validation cost; consecutive frames overlap in their action windows anyway.
+    """
+    datasets = list(getattr(mixture_dataset, "datasets", [mixture_dataset]))
+    starts = getattr(mixture_dataset, "effective_starts", None)
+    if starts is None:
+        starts = [0]
+        for ds in datasets[:-1]:
+            starts.append(starts[-1] + len(ds))
+    indices = []
+    for ds, start in zip(datasets, starts):
+        index = ds.episode_data_index
+        for frame_from, frame_to in zip(index["from"].tolist(), index["to"].tolist()):
+            indices.extend(range(int(start) + int(frame_from), int(start) + int(frame_to), stride))
+    return indices
+
+
+def run_full_validation(step, evaluator, early_stopping, model, accelerator, tracker_type, output_dir,
+                        keep_last, codec_batches, snapshot_samples):
+    """Full-val pass on all ranks at a checkpoint node, then early-stopping bookkeeping.
+
+    ``early_stopping`` may be None (full validation logged only). Returns True on every rank
+    when it says to stop; the decision uses the same all-gathered metric on all ranks, so the
+    subsequent break is synchronized.
+    """
+    log_dict = evaluator.evaluate_full(
+        model, accelerator, step, codec_batches=codec_batches, snapshot_samples=snapshot_samples
+    )
+    should_stop = False
+    if early_stopping is None:
+        if accelerator.is_main_process:
+            removed = prune_checkpoints(output_dir, keep_last, protect_steps=[step])
+            if removed:
+                logger.info(f"Removed checkpoints beyond the last {keep_last}: {removed}")
+    else:
+        primary = log_dict.get(early_stopping.metric)
+        if primary is None or not math.isfinite(float(primary)):
+            logger.warning(
+                f"Full validation at step {step} has no finite {early_stopping.metric!r}; "
+                "early stopping not updated for this checkpoint"
+            )
+        else:
+            improved, should_stop = early_stopping.update(step, primary)
+            if should_stop:
+                logger.info(
+                    f"Early stopping at step {step}: no improvement of {early_stopping.metric} for "
+                    f"{early_stopping.patience} evaluations (best {early_stopping.best_value:.6g} "
+                    f"at step {early_stopping.best_step})"
+                )
+            log_dict["eval_full/early_stopping/best_value"] = early_stopping.best_value
+            log_dict["eval_full/early_stopping/best_step"] = early_stopping.best_step
+            log_dict["eval_full/early_stopping/bad_evals"] = early_stopping.bad_evals
+            if accelerator.is_main_process:
+                summary = early_stopping.summary()
+                write_early_stopping_json(Path(output_dir) / "early_stopping.json", summary)
+                if early_stopping.history[-1]["is_best"]:
+                    update_best_symlink(output_dir, step, summary)
+                removed = prune_checkpoints(
+                    output_dir, keep_last,
+                    protect_steps=[early_stopping.best_step, step],
+                )
+                if removed:
+                    logger.info(f"Removed checkpoints beyond the last {keep_last}: {removed}")
+    accelerator.wait_for_everyone()
+    if tracker_type != "none":
+        accelerator.log(log_dict, step=step)
+    return should_stop
 
 
 def _resolve_data_config_path(config_path: str) -> Path:
@@ -855,6 +933,47 @@ def finetune(cfg: DictConfig):
         output_dir=output_dir,
     )
 
+    # Full validation pass at checkpoint nodes (eval_full.*). Separate loader so its batch
+    # size and frame stride do not touch the single-batch periodic eval above.
+    eval_full_cfg = cfg.get("eval_full", None)
+    eval_full_enabled = (
+        eval_full_cfg is not None
+        and bool(eval_full_cfg.enabled)
+        and overfit_batch is None
+        and not _dry_run
+    )
+    if eval_full_enabled:
+        full_eval_dataset = eval_dataset
+        frame_stride = int(eval_full_cfg.frame_stride)
+        if frame_stride > 1:
+            strided = strided_frame_indices(eval_dataset, frame_stride)
+            full_eval_dataset = Subset(eval_dataset, strided)
+            logger.info(
+                f"Full validation: every {frame_stride}-th frame -> {len(strided)} of {len(eval_dataset)} samples"
+            )
+        full_eval_sampler = DistributedSampler(
+            full_eval_dataset,
+            num_replicas=sampler_num_replicas,
+            rank=sampler_rank,
+            seed=cfg.seed,
+            shuffle=False,
+        )
+        full_eval_dataloader = DataLoader(
+            full_eval_dataset,
+            batch_size=int(eval_full_cfg.batch_size),
+            sampler=full_eval_sampler,
+            shuffle=False,
+            num_workers=dl_num_workers,
+            pin_memory=cfg.model.pin_memory,
+            persistent_workers=cfg.model.persistent_workers,
+            worker_init_fn=worker_init_fn,
+            collate_fn=action_collate_fn,
+            prefetch_factor=dl_prefetch_factor,
+        )
+        evaluator.set_full_dataloader(full_eval_dataloader)
+    else:
+        logger.info("Full validation at checkpoint nodes is disabled")
+
     if overfit_batch is not None:
         logger.info(
             "Overfit mode: periodic eval will reuse the current overfit training batch "
@@ -1002,11 +1121,16 @@ def finetune(cfg: DictConfig):
                 ema_model.ema_model.load_state_dict(checkpoint["ema_model_state_dict"])
             except KeyError:
                 logger.warning("EMA model not found in checkpoint, skipping EMA update")
+        # Read everything still needed below before the checkpoint dict is released.
+        _resumed_rm665_samples_seen = checkpoint.get("rm665_samples_seen")
+        _resumed_early_stopping = checkpoint.get("early_stopping")
         del checkpoint  # Clean up checkpoint to avoid OOM
         torch.cuda.empty_cache()
         logger.info(f"Resuming training from step {step}")
     else:
         resume_dataloader = False
+        _resumed_rm665_samples_seen = None
+        _resumed_early_stopping = None
         step = 0
         epoch = 0
         action_batch_idx = 0
@@ -1122,6 +1246,30 @@ def finetune(cfg: DictConfig):
 
     # Initialize experiment tracker (moved here so all setup logs precede wandb init)
     tracker_type = init_experiment_tracker(cfg, accelerator, output_dir)
+
+    # Early stopping lives on every rank; the stop decision is made from the all-gathered
+    # full-validation metric, so it is identical everywhere without extra communication.
+    early_stopping = None
+    es_cfg = cfg.get("early_stopping", None)
+    if eval_full_enabled and es_cfg is not None and bool(es_cfg.enabled):
+        early_stopping = EarlyStopping(
+            es_cfg.metric,
+            mode=es_cfg.get("mode", "min"),
+            min_delta_rel=es_cfg.get("min_delta_rel", 0.002),
+            patience=es_cfg.get("patience", 4),
+        )
+        early_stopping.load_state_dict(_resumed_early_stopping)
+        logger.info(
+            f"Early stopping on {early_stopping.metric} (mode={early_stopping.mode}, "
+            f"patience={early_stopping.patience}, min_delta_rel={early_stopping.min_delta_rel})"
+            + (
+                f"; resumed with best {early_stopping.best_value:.6g} at step {early_stopping.best_step}"
+                if early_stopping.best_value is not None
+                else ""
+            )
+        )
+    checkpoint_keep_last = int(cfg.get("checkpoint_keep_last", 0))
+
     rm665_metrics = None
     if cfg.get('rm665_metrics', False) and accelerator.is_main_process:
         from g05.adapters.training_metrics import TrainingMetrics
@@ -1130,7 +1278,7 @@ def finetune(cfg: DictConfig):
             output_dir, sum(len(ds) for ds in train_dataset.datasets),
             cfg.model.batch_size * accelerator.num_processes * cfg.model.grad_accumulation_steps,
             initial_step=step,
-            initial_samples=checkpoint.get('rm665_samples_seen') if cfg.resume_ckpt and checkpoint else None,
+            initial_samples=_resumed_rm665_samples_seen,
         )
         manifest = rm665_metrics.manifest({emb: processor.joint_bounds.limits
                                           for emb, processor in train_processor.processors.items()})
@@ -1144,6 +1292,7 @@ def finetune(cfg: DictConfig):
     # Train!
     logger.info("Starting training...")
     training_done = False
+    _ckpt_node = False  # whether the latest step was a checkpoint node (already saved + validated)
     with tqdm.tqdm(initial=step, total=max_steps, leave=False, dynamic_ncols=True) as progress:
         latest_action_eval_batch = None
         _period_train_start = time.time()
@@ -1342,7 +1491,10 @@ def finetune(cfg: DictConfig):
                     torch.cuda.synchronize()
 
                 # Save checkpoint in the main process
-                if is_optimizer_step and step > 0 and (step % cfg.checkpointing_steps) == 0 and not _dry_run:
+                _ckpt_node = (
+                    is_optimizer_step and step > 0 and (step % cfg.checkpointing_steps) == 0 and not _dry_run
+                )
+                if _ckpt_node:
                     if accelerator.is_main_process:
                         logger.info(f"Saving model checkpoint for step {step} ...")
                         save_training_checkpoint(
@@ -1356,6 +1508,7 @@ def finetune(cfg: DictConfig):
                             optimizer=optimizer,
                             scheduler=scheduler,
                             ema_model=ema_model if use_ema else None,
+                            early_stopping=early_stopping.state_dict() if early_stopping is not None else None,
                         )
                         logger.info(f"step {step} checkpoint saved")
                         if rm665_metrics is not None:
@@ -1367,6 +1520,22 @@ def finetune(cfg: DictConfig):
                     # is still doing IO, causing NCCL timeout.
                     accelerator.wait_for_everyone()
 
+                    # Full validation and early stopping run on every rank, outside the
+                    # logging gate above (which only rank 0 may enter in some setups).
+                    if eval_full_enabled:
+                        stop_now = run_full_validation(
+                            step, evaluator, early_stopping, unwrap_model(model), accelerator,
+                            tracker_type, output_dir, checkpoint_keep_last,
+                            int(eval_full_cfg.codec_batches), int(eval_full_cfg.snapshot_samples),
+                        )
+                        if stop_now:
+                            training_done = True
+                            break
+                    elif accelerator.is_main_process:
+                        removed = prune_checkpoints(output_dir, checkpoint_keep_last, protect_steps=[step])
+                        if removed:
+                            logger.info(f"Removed checkpoints beyond the last {checkpoint_keep_last}: {removed}")
+
                 # Stop training when max_steps is reached
                 if step >= max_steps:
                     logger.info(f"Max step {max_steps} reached, stop training ...")
@@ -1376,7 +1545,9 @@ def finetune(cfg: DictConfig):
             epoch += 1
 
     # The 665 recipe retains optimizer/scheduler for resume, including final save.
-    if not _dry_run and accelerator.is_main_process:
+    # A checkpoint node at exactly this step (max_steps or an early stop on a node) already saved it.
+    _final_save_needed = not _dry_run and not _ckpt_node
+    if _final_save_needed and accelerator.is_main_process:
         logger.info(f"Saving model checkpoint for step {step} ...")
         save_training_checkpoint(
             output_dir,
@@ -1391,12 +1562,21 @@ def finetune(cfg: DictConfig):
             optimizer=optimizer if cfg.get('rm665_metrics', False) else None,
             scheduler=scheduler if cfg.get('rm665_metrics', False) else None,
             ema_model=ema_model if use_ema else None,
+            early_stopping=early_stopping.state_dict() if early_stopping is not None else None,
         )
         if rm665_metrics is not None:
             receipt = rm665_metrics.checkpoint(step, unwrap_model(model), optimizer)
             if tracker_type != 'none':
                 accelerator.log(receipt, step=step)
 
+    accelerator.wait_for_everyone()
+    # The final checkpoint competes for best.pt like every other one.
+    if _final_save_needed and eval_full_enabled:
+        run_full_validation(
+            step, evaluator, early_stopping, unwrap_model(model), accelerator,
+            tracker_type, output_dir, checkpoint_keep_last,
+            int(eval_full_cfg.codec_batches), int(eval_full_cfg.snapshot_samples),
+        )
     accelerator.wait_for_everyone()
     accelerator.end_training()
 
